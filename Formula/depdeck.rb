@@ -1,9 +1,9 @@
 class Depdeck < Formula
   desc "Turn direct npm dependencies into a trading-card deck"
   homepage "https://github.com/pragatikumari0927/depdeck"
-  url "https://github.com/pragatikumari0927/depdeck/archive/refs/tags/v1.0.0.tar.gz"
-  version "1.0.0"
-  sha256 "975d5738f435c43dee6ec3e483b737ba3f0c20bce1a0ab422f0f0255cd87715a"
+  url "https://github.com/pragatikumari0927/depdeck/archive/refs/tags/v1.1.0.tar.gz"
+  version "1.1.0"
+  sha256 "0dec8990d70292340ace3676e0d81fc4cbc946f41049e1a4b31ca2c08d495caa"
   license "MIT"
 
   depends_on "go" => :build
@@ -17,6 +17,11 @@ class Depdeck < Formula
 
   test do
     require "json"
+    notices = (pkgshare/"THIRD_PARTY_NOTICES.txt").read
+    assert_includes notices, "Package artwork: Vite"
+    assert_includes notices, "Copyright (c) 2019-present, VoidZero Inc. and Vite contributors"
+    assert_includes notices, "Permission is hereby granted, free of charge"
+    assert_includes notices, "THE SOFTWARE IS PROVIDED \"AS IS\""
     assert_equal "depdeck #{version}", shell_output("#{bin}/depdeck --version").strip
     (testpath/"package.json").write("{}")
     assessment = JSON.parse(shell_output("#{bin}/depdeck check --json"))
