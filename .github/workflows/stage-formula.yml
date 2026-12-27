@@ -1,0 +1,145 @@
+name: Prepare a formula proposal
+
+on:
+  push:
+    branches: [main]
+    paths: &policy_paths
+      - '.github/workflows/stage-formula.yml'
+      - '.github/workflows/publisher-access.yml'
+      - 'scripts/*publisher*.py'
+  pull_request:
+    paths: *policy_paths
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed Depdeck v1.2.0 commit (40 hex digits)
+        type: string
+        required: true
+      digest:
+        description: Reviewed SHA-256 of the published v1.2.0 source tarball
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  CANDIDATE: ${{ inputs.candidate }}
+  EXPECTED_SHA256: ${{ inputs.digest }}
+
+jobs:
+  policy-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest scripts.test_publisher_guard -v
+
+  authorize:
+    needs: policy-tests
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository_id == '1456064400' && github.repository == 'pragatikumari0927/homebrew-tap' &&
+      github.actor_id == github.repository_owner_id && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a configured reviewer and protected environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publisher_guard.py before
+
+  approval:
+    needs: authorize
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    environment: depdeck-tap
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the designated reviewer on this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publisher_guard.py after
+
+  prepare:
+    needs: approval
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      formula: ${{ steps.generate.outputs.formula }}
+    steps:
+      - name: Generate from the reviewed public source without write access
+        id: generate
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://github.com/pragatikumari0927/depdeck/archive/refs/tags/v1.2.0.tar.gz
+          curl --proto '=https' --proto-redir '=https' --max-time 120 -fsSL "$url" -o source.tar.gz
+          echo "$EXPECTED_SHA256  source.tar.gz" | sha256sum -c
+          mkdir -p scripts release/Formula
+          tar -xOzf source.tar.gz depdeck-1.2.0/scripts/release-formula.mjs > scripts/release-formula.mjs
+          tar -xOzf source.tar.gz depdeck-1.2.0/release/Formula/depdeck.rb.in > release/Formula/depdeck.rb.in
+          node scripts/release-formula.mjs v1.2.0 source.tar.gz proposal.rb
+          test -s proposal.rb
+          test "$(wc -c < proposal.rb)" -lt 16384
+          grep -Fx "  sha256 \"$EXPECTED_SHA256\"" proposal.rb
+          grep -Fx "  url \"$url\"" proposal.rb
+          grep -Fx '  version "1.2.0"' proposal.rb
+          echo "formula=$(base64 -w0 proposal.rb)" >> "$GITHUB_OUTPUT"
+
+  propose:
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: depdeck-v1-2-tap
+    permissions:
+      contents: write
+    steps:
+      # Treat the formula as data. Never execute upstream code in this job.
+      - name: Create a review branch only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: pragatikumari0927/homebrew-tap
+          FORMULA: ${{ needs.prepare.outputs.formula }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api installation/repositories --jq '[.total_count, .repositories[0].id] | join(" ")')" = '1 1456064400'
+          upstream=https://api.github.com/repos/pragatikumari0927/depdeck
+          curl -fsS "$upstream/releases/tags/v1.2.0" | jq -e '.tag_name == "v1.2.0" and .draft == false and .prerelease == false and .published_at != null' >/dev/null
+          obj=$(curl -fsS "$upstream/git/ref/tags/v1.2.0" | jq -c .object)
+          if [[ $(jq -r .type <<< "$obj") == tag ]]; then
+            obj=$(curl -fsS "$upstream/git/tags/$(jq -r .sha <<< "$obj")" | jq -c .object)
+          fi
+          test "$(jq -r .type <<< "$obj")" = commit
+          test "$(jq -r .sha <<< "$obj")" = "$CANDIDATE"
+          base=$(gh api "repos/$GH_REPO/commits/heads/main")
+          test "$(jq -r .sha <<< "$base")" = "$GITHUB_SHA"
+          test -n "$FORMULA"
+          tree=$(jq -n --arg base "$(jq -r .commit.tree.sha <<< "$base")" \
+            '{base_tree:$base, tree:[{path:"Formula/depdeck.rb",mode:"100644",type:"blob",content:(env.FORMULA|@base64d)}]}' |
+            gh api "repos/$GH_REPO/git/trees" --method POST --input - --jq .sha)
+          commit=$(jq -n --arg tree "$tree" \
+            '{message:"Propose Depdeck 1.2.0", tree:$tree, parents:[env.GITHUB_SHA]}' |
+            gh api "repos/$GH_REPO/git/commits" --method POST --input - --jq .sha)
+          gh api "repos/$GH_REPO/git/refs" --method POST \
+            -f ref=refs/heads/propose-depdeck-1.2.0 -f sha="$commit" --silent
+          echo "[Review the formula and open a PR](https://github.com/$GH_REPO/compare/main...propose-depdeck-1.2.0?expand=1)" >> "$GITHUB_STEP_SUMMARY"
